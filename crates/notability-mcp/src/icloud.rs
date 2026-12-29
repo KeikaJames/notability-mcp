@@ -13,11 +13,19 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
-use crate::{Server, config::Config, library};
+use crate::{
+    Server,
+    config::Config,
+    library,
+    pages::{Cache, PAGE_CHARS, Text},
+};
 
-const PAGE_CHARS: usize = 24_000;
+#[derive(Default)]
+pub struct ReadCache {
+    sessions: Cache<(Text, usize, usize)>,
+    page_counts: Cache<usize>,
+}
 
 #[derive(Deserialize, JsonSchema)]
 struct CloudQuery {
@@ -63,27 +71,31 @@ impl Server {
     }
 
     #[tool(
-        description = "Read body text, editable text boxes and LaTeX in archive order from a local iCloud note. Excludes handwriting and attachments.",
+        description = "Read typed text, text boxes and LaTeX in archive order from a local iCloud note.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn icloud_read_text(
         &self,
         Parameters(input): Parameters<CloudText>,
     ) -> Result<CallToolResult, ErrorData> {
-        self.run(false, move |config| native_text(root(config)?, input))
-            .await
+        self.run(false, move |config| {
+            config.icloud_cache.native_text(root(config)?, input)
+        })
+        .await
     }
 
     #[tool(
-        description = "Read one page of a local iCloud note's embedded PDF, with attachment digest and page count. Excludes overlays and handwriting.",
+        description = "Read one page of text from an embedded PDF and return the page count.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn icloud_read_pdf(
         &self,
         Parameters(input): Parameters<CloudPage>,
     ) -> Result<CallToolResult, ErrorData> {
-        self.run(false, move |config| pdf(root(config)?, input))
-            .await
+        self.run(false, move |config| {
+            config.icloud_cache.pdf(root(config)?, input)
+        })
+        .await
     }
 }
 
@@ -99,31 +111,26 @@ fn root(config: &Config) -> Result<&Path> {
     Ok(root)
 }
 
-fn packages(root: &Path) -> Result<Vec<String>> {
-    let mut ids = Vec::new();
+fn list(root: &Path, input: CloudQuery) -> Result<Value> {
+    let needle = input.query.trim().to_lowercase();
+    let mut total = 0usize;
+    let mut files = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let Ok(id) = entry.file_name().into_string() else {
             continue;
         };
-        if id.ends_with(".nbn") && !id.starts_with('.') && entry.file_type()?.is_dir() {
-            ids.push(id);
+        if let Some(title) = id.strip_suffix(".nbn")
+            && !id.starts_with('.')
+            && entry.file_type()?.is_dir()
+        {
+            total += 1;
+            if needle.is_empty() || title.to_lowercase().contains(&needle) {
+                files.push(id);
+            }
         }
     }
-    ids.sort();
-    Ok(ids)
-}
-
-fn list(root: &Path, input: CloudQuery) -> Result<Value> {
-    let mut files = packages(root)?;
-    let total = files.len();
-    let needle = input.query.trim().to_lowercase();
-    files.retain(|id| {
-        id.strip_suffix(".nbn")
-            .unwrap_or(id)
-            .to_lowercase()
-            .contains(&needle)
-    });
+    files.sort_unstable();
     let notes: Vec<_> = files
         .iter()
         .skip(input.offset)
@@ -137,87 +144,91 @@ fn list(root: &Path, input: CloudQuery) -> Result<Value> {
     }))
 }
 
-// Accept only exact names of real, top-level packages. No lookup by user-provided path.
 fn package(root: &Path, id: &str) -> Result<PathBuf> {
-    let name = packages(root)?
-        .into_iter()
-        .find(|name| name == id)
-        .context("Choose an exact iCloud note ID")?;
-    Ok(root.join(name))
-}
-
-fn native_text(root: &Path, input: CloudText) -> Result<Value> {
-    let base = package(root, &input.id)?;
-    let path = library::resolve(&base, Path::new("Session.plist"))?;
-    const MAX_SESSION: u64 = 64 * 1024 * 1024;
-    let mut data = Vec::new();
-    fs::File::open(path)?
-        .take(MAX_SESSION + 1)
-        .read_to_end(&mut data)?;
-    ensure!(data.len() as u64 <= MAX_SESSION, "Session exceeds 64 MiB");
-    let native = notability_render::native_text(&data)?;
-    let count = native.text.chars().count();
-    let page: String = native
-        .text
-        .chars()
-        .skip(input.offset)
-        .take(PAGE_CHARS)
-        .collect();
-    let end = input.offset.saturating_add(page.chars().count());
-    Ok(json!({
-        "id": input.id, "text": page, "text_boxes": native.text_boxes,
-        "equations": native.equations, "characters": count,
-        "next_offset": (end < count).then_some(end)
-    }))
-}
-
-fn pdf(root: &Path, input: CloudPage) -> Result<Value> {
-    let base = package(root, &input.id)?;
-    let folder = base.join("PDFs");
     ensure!(
-        folder.canonicalize()? == folder && folder.is_dir(),
-        "PDF folder unavailable"
+        id.ends_with(".nbn")
+            && !id.starts_with('.')
+            && Path::new(id).file_name() == Some(id.as_ref()),
+        "Expected a visible .nbn package name"
     );
-    let mut pdfs = Vec::new();
-    for entry in fs::read_dir(&folder)? {
-        let entry = entry?;
-        let path = entry.path();
-        if entry.file_type()?.is_file()
-            && !entry.file_name().to_string_lossy().starts_with('.')
-            && path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
-        {
-            pdfs.push(entry.file_name());
-        }
+    let path = root.join(id);
+    ensure!(
+        path.canonicalize()? == path && path.is_dir(),
+        "Invalid iCloud package"
+    );
+    Ok(path)
+}
+
+impl ReadCache {
+    fn native_text(&self, root: &Path, input: CloudText) -> Result<Value> {
+        let base = package(root, &input.id)?;
+        let path = library::resolve(&base, Path::new("Session.plist"))?;
+        let session = self.sessions.get(&path, || {
+            const MAX_SESSION: u64 = 64 * 1024 * 1024;
+            let mut data = Vec::new();
+            fs::File::open(&path)?
+                .take(MAX_SESSION + 1)
+                .read_to_end(&mut data)?;
+            ensure!(data.len() as u64 <= MAX_SESSION, "Session exceeds 64 MiB");
+            let native = notability_render::native_text(&data)?;
+            Ok((Text::new(native.text), native.text_boxes, native.equations))
+        })?;
+        let (text, boxes, equations) = &*session;
+        let (page, next_offset) = text.page(input.offset);
+        Ok(json!({
+            "id": input.id, "text": page, "text_boxes": boxes, "equations": equations,
+            "characters": text.characters, "next_offset": next_offset
+        }))
     }
-    pdfs.sort();
-    let name = pdfs
-        .get(input.file_index)
-        .context("No PDF at this attachment index")?;
-    let path = library::resolve(&folder, Path::new(name))?;
-    const MAX_PDF: u64 = 256 * 1024 * 1024;
-    let file = fs::File::open(&path)?;
-    ensure!(file.metadata()?.len() <= MAX_PDF, "PDF exceeds 256 MiB");
-    let pages = library::pdf_pages(&path)?;
-    ensure!((1..=pages).contains(&input.page), "Page outside PDF");
-    let n = input.page.to_string();
-    let out = Command::new("pdftotext")
-        .args(["-f", &n, "-l", &n, "-layout", "-enc", "UTF-8"])
-        .arg(&path)
-        .arg("-")
-        .output()?;
-    ensure!(out.status.success(), "Could not read PDF text");
-    let mut hash = Sha256::new();
-    let bytes = std::io::copy(&mut file.take(MAX_PDF + 1), &mut hash)?;
-    ensure!(bytes <= MAX_PDF, "PDF exceeds 256 MiB");
-    let text = String::from_utf8(out.stdout)?;
-    Ok(json!({
-        "id":input.id, "attachments":pdfs.len(), "index":input.file_index,
-        "pages":pages, "page":input.page, "sha256":format!("{:x}", hash.finalize()),
-        "text":text.chars().take(PAGE_CHARS).collect::<String>(),
-        "truncated":text.chars().nth(PAGE_CHARS).is_some()
-    }))
+
+    fn pdf(&self, root: &Path, input: CloudPage) -> Result<Value> {
+        let base = package(root, &input.id)?;
+        let folder = base.join("PDFs");
+        ensure!(
+            folder.canonicalize()? == folder && folder.is_dir(),
+            "PDF folder unavailable"
+        );
+        let mut pdfs = Vec::new();
+        for entry in fs::read_dir(&folder)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_file()
+                && !entry.file_name().to_string_lossy().starts_with('.')
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+            {
+                pdfs.push(entry.file_name());
+            }
+        }
+        pdfs.sort_unstable();
+        let name = pdfs
+            .get(input.file_index)
+            .context("No PDF at this attachment index")?;
+        let path = library::resolve(&folder, Path::new(name))?;
+        const MAX_PDF: u64 = 256 * 1024 * 1024;
+        let pages = *self.page_counts.get(&path, || {
+            ensure!(path.metadata()?.len() <= MAX_PDF, "PDF exceeds 256 MiB");
+            library::pdf_pages(&path)
+        })?;
+        ensure!((1..=pages).contains(&input.page), "Page outside PDF");
+        let n = input.page.to_string();
+        let out = Command::new("pdftotext")
+            .args(["-f", &n, "-l", &n, "-layout", "-enc", "UTF-8"])
+            .arg(&path)
+            .arg("-")
+            .output()?;
+        ensure!(out.status.success(), "Could not read PDF text");
+        let mut text = String::from_utf8(out.stdout)?;
+        let cut = text.char_indices().nth(PAGE_CHARS);
+        if let Some((end, _)) = cut {
+            text.truncate(end);
+        }
+        Ok(json!({
+            "id":input.id, "attachments":pdfs.len(), "index":input.file_index,
+            "pages":pages, "page":input.page, "text":text, "truncated":cut.is_some()
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -281,31 +292,35 @@ mod tests {
             ".hidden.nbn",
             "file.nbn",
             "bad/sub.nbn",
+            "Chapter 00.nbn/../Chapter 00.nbn",
+            "chapter 00.nbn",
         ] {
             assert!(package(&dir, bad).is_err());
         }
         symlink(dir.join("file.nbn"), pkg.join("Session.plist"))?;
         assert!(
-            native_text(
-                &dir,
-                CloudText {
-                    id: id.into(),
-                    offset: 0
-                }
-            )
-            .is_err()
+            ReadCache::default()
+                .native_text(
+                    &dir,
+                    CloudText {
+                        id: id.into(),
+                        offset: 0
+                    }
+                )
+                .is_err()
         );
         symlink(&dir, pkg.join("PDFs"))?;
         assert!(
-            pdf(
-                &dir,
-                CloudPage {
-                    id: id.into(),
-                    file_index: 0,
-                    page: 1
-                }
-            )
-            .is_err()
+            ReadCache::default()
+                .pdf(
+                    &dir,
+                    CloudPage {
+                        id: id.into(),
+                        file_index: 0,
+                        page: 1
+                    }
+                )
+                .is_err()
         );
         Ok(())
     }
@@ -332,8 +347,9 @@ mod tests {
             "λ".repeat(PAGE_CHARS)
         );
         fs::write(&source, &data)?;
+        let cache = ReadCache::default();
         let fetch = |offset| {
-            native_text(
+            cache.native_text(
                 &dir,
                 CloudText {
                     id: id.into(),
@@ -349,6 +365,10 @@ mod tests {
         assert_eq!(next["text"], "\nRatio\n$$\\frac{a}{b}$$");
         assert!(next["next_offset"].is_null());
         assert_eq!(fs::read_to_string(&source)?, data);
+        fs::write(&source, data.replace("Ratio", "New value"))?;
+        assert_eq!(fetch(PAGE_CHARS)?["text"], "\nNew value\n$$\\frac{a}{b}$$");
+        fs::remove_file(&source)?;
+        assert!(fetch(0).is_err());
         Ok(())
     }
 }

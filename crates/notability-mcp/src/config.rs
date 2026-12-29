@@ -69,6 +69,8 @@ pub struct OAuth {
 pub struct Config {
     pub markdown: crate::pages::Cache<crate::pages::Text>,
     #[cfg(target_os = "macos")]
+    pub icloud_cache: crate::icloud::ReadCache,
+    #[cfg(target_os = "macos")]
     pub icloud_root: Option<PathBuf>,
     pub root: PathBuf,
     pub raw: PathBuf,
@@ -104,6 +106,8 @@ impl Config {
         let handwriting = Models::new(library.models, library.styles, file.handwriting)?;
         Ok(Self {
             markdown: Default::default(),
+            #[cfg(target_os = "macos")]
+            icloud_cache: Default::default(),
             #[cfg(target_os = "macos")]
             icloud_root: file.mcp.icloud_root,
             root: library.root,

@@ -31,15 +31,20 @@ The tools are disabled by default and never registered on the HTTP server.
   follow `next_offset` in characters. The limits are 64 MiB per session,
   2 MiB of extracted text and 24,000 characters per response.
 - `icloud_read_pdf` takes an `id`, a one-based `page` and an optional zero-based
-  `file_index` sorted by attachment name. It returns the page text (up to
-  24,000 characters), page count and SHA-256 digest of the PDF. Install
+  `file_index` sorted by attachment name. It returns up to 24,000 characters of page
+  text, a truncation flag and the page count. Install
   Poppler's `pdfinfo` and `pdftotext` on the server's PATH. The PDF size limit
   is 256 MiB.
 
 The server reads files on demand and leaves the note library unchanged.
-These tools cover local legacy packages with typed content and embedded PDFs.
-Handwriting and PDF annotations remain separate. This path requires no backup
-ingestion, OAuth or remote endpoint.
+Handwriting and PDF annotations remain separate.
+
+## Paginated reads
+
+Use the same MCP process to follow `next_offset`. It retains up to four recent
+entries per category: decoded native text, Markdown and PDF page counts.
+Each request checks the file revision. After an edit, restart pagination at
+offset zero to read the new version from the beginning.
 
 ## Standalone audio transcription
 
