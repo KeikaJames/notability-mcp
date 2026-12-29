@@ -5,6 +5,8 @@ mod ink_inspect;
 #[cfg(target_os = "macos")]
 mod legacy;
 #[cfg(target_os = "macos")]
+pub use legacy::{NativeText, native_text};
+#[cfg(target_os = "macos")]
 mod math;
 #[cfg(target_os = "macos")]
 mod modern;

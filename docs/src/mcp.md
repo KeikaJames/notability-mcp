@@ -16,6 +16,36 @@ Scrawler caches the style-only FiLM projections across text lines, without chang
 
 Set `mcp.warm_models = true` on an always-on generation server to exercise the default English and math models once in the background at startup. Search, note reads and status checks remain available. `model_status` reports startup readiness and per-model time; handwriting requests during warmup should wait and retry. Neither the warmup samples nor their strokes are saved. The engines remain resident until the MCP process stops; new tensor shapes can still incur some first-use compilation. Model-free deployments can leave this off.
 
+## Local iCloud notes on macOS
+
+To read locally available Notability packages, set `icloud_root` under `[mcp]`
+to the absolute, canonical path of the directory containing the `.nbn` folders.
+Restart the stdio server. Only enable this for a trusted local client, as it
+grants read access to every visible package directly under that directory.
+The tools are disabled by default and never registered on the HTTP server.
+
+- `icloud_list_notes` lists up to 50 package titles. Pass an optional `query`
+  for a case-insensitive substring match and use `next_offset` to continue.
+- `icloud_read_text` reads body text, text boxes and LaTeX from the selected
+  `Session.plist` in archive order. Use the exact `id` from the listing and
+  follow `next_offset` in characters. The limits are 64 MiB per session,
+  2 MiB of extracted text and 24,000 characters per response.
+- `icloud_read_pdf` takes an `id`, a one-based `page` and an optional zero-based
+  `file_index` sorted by attachment name. It returns up to 24,000 characters of page
+  text, a truncation flag and the page count. Install
+  Poppler's `pdfinfo` and `pdftotext` on the server's PATH. The PDF size limit
+  is 256 MiB.
+
+The server reads files on demand and leaves the note library unchanged.
+Handwriting and PDF annotations remain separate.
+
+## Paginated reads
+
+Use the same MCP process to follow `next_offset`. It retains up to four recent
+entries per category: decoded native text, Markdown and PDF page counts.
+Each request checks the file revision. After an edit, restart pagination at
+offset zero to read the new version from the beginning.
+
 ## Standalone audio transcription
 
 Enable the shared `[transcription]` table and attach audio or video to `transcribe_audio`. The first audio track streams through bounded model windows with no recording-duration cap. Attachment transport still accepts up to 64 MiB; ChatGPT can impose a smaller client limit. Poll `get_transcription` after `poll_after_seconds`, then follow `result.next_offset` for every timestamped segment. The normal export retention policy applies. Temporary audio is deleted after processing.

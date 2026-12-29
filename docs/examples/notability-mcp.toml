@@ -8,6 +8,8 @@ pdftotext = "pdftotext"
 
 [mcp]
 # Local MCP clients can use stdio directly.
+# macOS stdio only. To read local .nbn packages, specify their parent directory.
+# icloud_root = "/absolute/path/to/Notability/Documents"
 # For remote clients, configure HTTPS and OAuth.
 # listen = "127.0.0.1:18766"
 # public_url = "https://notes.example.com"

@@ -103,27 +103,26 @@ pub fn search(config: &Config, query: &str) -> Result<Value> {
 pub fn read_text(path: &Path, limit: u64) -> Result<String> {
     let mut bytes = Vec::new();
     File::open(path)?.take(limit).read_to_end(&mut bytes)?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 pub(crate) fn readable_markdown(config: &Config, relative: &Path) -> Result<PathBuf> {
-    resolve(&config.raw, relative)?;
-    resolve(&config.processed, &relative.join("note.md")).or_else(|error| {
-        if source_format(relative) == Some("source_markdown") {
-            resolve(&config.raw, relative)
-        } else {
-            Err(error)
-        }
-    })
+    let raw = resolve(&config.raw, relative)?;
+    markdown_for(config, relative, &raw)
+}
+
+pub(crate) fn markdown_for(config: &Config, relative: &Path, raw: &Path) -> Result<PathBuf> {
+    match resolve(&config.processed, &relative.join("note.md")) {
+        Err(_) if source_format(relative) == Some("source_markdown") => Ok(raw.to_owned()),
+        other => other,
+    }
 }
 
 pub fn fetch(config: &Config, id: &str, offset: usize) -> Result<Value> {
     let path = readable_markdown(config, Path::new(id))?;
-    let text = read_text(&path, MAX_TEXT)?;
-    let page: String = text.chars().skip(offset).take(24_000).collect();
-    let end = offset.saturating_add(page.chars().count());
-    let next_offset = (end < text.chars().count()).then_some(end);
-    Ok(json!({"id": id, "title": title(&text, id), "text": page, "url": url(config, id), "metadata": {"next_offset": next_offset, "indexed_byte_limit": MAX_TEXT}}))
+    let text = config.markdown.get(&path, || read_text(&path, MAX_TEXT).map(crate::pages::Text::new))?;
+    let (page, next_offset) = text.page(offset);
+    Ok(json!({"id": id, "title": title(&text.body, id), "text": page, "url": url(config, id), "metadata": {"next_offset": next_offset, "indexed_byte_limit": MAX_TEXT}}))
 }
 
 pub fn file(config: &Config, id: &str, format: &str) -> Result<(PathBuf, &'static str)> {
@@ -137,7 +136,7 @@ pub fn file(config: &Config, id: &str, format: &str) -> Result<(PathBuf, &'stati
     let relative = Path::new(id);
     let source = resolve(&config.raw, relative)?;
     match format {
-        "markdown" => Ok((readable_markdown(config, relative)?, "text/markdown; charset=utf-8")),
+        "markdown" => Ok((markdown_for(config, relative, &source)?, "text/markdown; charset=utf-8")),
         "source_markdown" if source_format(relative) == Some("source_markdown") =>
             Ok((source, "text/markdown; charset=utf-8")),
         "note" if source_format(relative) == Some("note") => Ok((source, "application/zip")),
@@ -354,7 +353,7 @@ fn pdf_info(pdf: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(out.stdout)?)
 }
 
-fn pdf_pages(pdf: &Path) -> Result<usize> {
+pub(crate) fn pdf_pages(pdf: &Path) -> Result<usize> {
     pdf_info(pdf, &[])?.lines().find_map(|line| line.strip_prefix("Pages:"))
         .context("PDF has no page count")?.trim().parse().context("Invalid page count")
 }
