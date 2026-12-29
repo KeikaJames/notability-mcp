@@ -351,8 +351,9 @@ fn color_text(color: Color) -> String {
 
 fn native_color(enc: &mut Encoder, color: Color) -> Result<Tree> {
     let [r, g, b, a] = rgba(color);
-    enc.simple(
+    enc.object(
         "UIColor",
+        &["UIColor", "NSColor", "NSObject"],
         [
             ("UIColorComponentCount", Tree::int(4)),
             ("UIRed", real(r)),
@@ -360,7 +361,7 @@ fn native_color(enc: &mut Encoder, color: Color) -> Result<Tree> {
             ("UIBlue", real(b)),
             ("UIAlpha", real(a)),
             ("NSColorSpace", Tree::int(2)),
-            ("NSRGB", Tree::data(format!("{r} {g} {b}\0").as_bytes())),
+            ("NSRGB", Tree::data(format!("{r} {g} {b}").as_bytes())),
         ],
     )
 }
@@ -613,11 +614,10 @@ fn formatted(
             ("NBAttributedLayoutStringCodingKey", Tree::uid(attr_index)),
         ],
     )?;
-    let version = enc.add(Tree::int(5));
-    let alignment = enc.add(Tree::int(0));
+    // GLKeyedArchiver decodes these as scalars, not references into $objects.
     let mut fields = vec![
-        ("formatVersion", version),
-        ("formattedStringTextAlignmentKey", alignment),
+        ("formatVersion", Tree::int(5)),
+        ("formattedStringTextAlignmentKey", Tree::int(0)),
         ("attributedString", legacy),
         ("NBAttributedBackingString", backing),
     ];
@@ -626,16 +626,9 @@ fn formatted(
 }
 
 fn paper_attributes(enc: &mut Encoder, paper: Paper) -> Result<Tree> {
-    paper_attributes_with_background(enc, paper, false)
-}
-
-fn paper_attributes_with_background(
-    enc: &mut Encoder,
-    paper: Paper,
-    background: bool,
-) -> Result<Tree> {
     let (_, _, name, orientation, _) = paper.spec();
-    let identifier = enc.value(if background { "Legacy:13" } else { "Legacy:0" })?;
+    // Notability uses the same unruled paper identifier with and without a PDF.
+    let identifier = enc.value("Legacy:13")?;
     let name = enc.value(name)?;
     let orientation = enc.value(orientation)?;
     let behavior = enc.value("staticWidth")?;
@@ -1294,7 +1287,7 @@ pub fn make(
     let overlay = enc.simple("HandwritingObject", [("SpatialHash", spatial)])?;
     let layout = enc.array(layouts)?;
     let paper_layout = enc.array(paper_layouts)?;
-    let paper = paper_attributes_with_background(&mut enc, doc.paper, !pdfs.is_empty())?;
+    let paper = paper_attributes(&mut enc, doc.paper)?;
     let paper_model = enc.object(
         "Notability.NoteDocumentPaperLayoutModel",
         &["NoteDocumentPaperLayoutModel", "NSObject"],
@@ -1350,7 +1343,6 @@ pub fn make(
     let language = enc.value("en_US")?;
     let version = enc.value("15.4")?;
     let tags = enc.value("")?;
-    let format = enc.add(Tree::int(9));
     let root = enc.simple(
         "NoteTakingSession",
         [
@@ -1360,7 +1352,7 @@ pub fn make(
             ("subject", subject),
             ("tags", tags),
             ("creationDate", date),
-            ("sessionFormatVersion", format),
+            ("sessionFormatVersion", Tree::int(9)),
             ("contentPlaybackEventManager", playback),
             (
                 "NBNoteTakingSessionDocumentPaperLayoutModelKey",
@@ -1432,7 +1424,13 @@ pub fn make(
     let result = (|| -> Result<()> {
         let prefix = format!("{package_name}/");
         let mut zip = ZipWriter::new(file);
-        for directory in ["", "Assets/", "Images/", "PDFs/", "Recordings/"] {
+        for directory in [
+            "Assets/",
+            "Images/",
+            "PDFs/",
+            "Recordings/",
+            "HandwritingIndex/",
+        ] {
             zip.add_directory(format!("{prefix}{directory}"), SimpleFileOptions::default())?;
         }
         files.extend([
@@ -1487,6 +1485,60 @@ mod native_export_tests {
         assert!(validate_generated(&path, "wrong", 2, &[]).is_err());
         assert!(validate_generated(&path, "Algebra _ review", 2, &["missing.pdf".into()]).is_err());
         assert_eq!(crate::validate_native_ink(&path).unwrap(), 2);
+    }
+
+    #[test]
+    fn exports_native_scalars_and_editable_math() -> Result<()> {
+        use plist::Value;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("typeset.note");
+        let document: Document = serde_json::from_value(serde_json::json!({
+            "title": "Typeset",
+            "pages": [{"objects": [
+                {"type":"text", "at":[32,40], "text":"Rate", "font":"TimesNewRomanPS-BoldMT"},
+                {"type":"latex", "at":[32,80], "latex":r"\frac{s}{t}"}
+            ]}]
+        }))?;
+        make(
+            &document,
+            &path,
+            |_| anyhow::bail!("unexpected asset"),
+            |_, _, _, _| anyhow::bail!("unexpected inference"),
+        )?;
+        let mut zip = ZipArchive::new(File::open(path)?)?;
+        assert!(zip.by_name("Typeset/HandwritingIndex/")?.is_dir());
+        let mut bytes = Vec::new();
+        zip.by_name("Typeset/Session.plist")?
+            .read_to_end(&mut bytes)?;
+        let session = Value::from_reader(std::io::Cursor::new(bytes))?;
+        let session = session.as_dictionary().unwrap();
+        let objects = session["$objects"].as_array().unwrap();
+        let deref = |v: &Value| &objects[v.as_uid().unwrap().get() as usize];
+        let dict = |v: &Value| deref(v).as_dictionary().unwrap();
+        let root = dict(&session["$top"].as_dictionary().unwrap()["$0"]);
+        // Check raw types. Our renderer also accepts UIDs here, unlike the Mac importer.
+        assert_eq!(root["sessionFormatVersion"].as_unsigned_integer(), Some(9));
+        let rich = dict(&root["richText"]);
+        let media = dict(&rich["mediaObjects"])["NS.objects"]
+            .as_array()
+            .unwrap();
+        assert_eq!(media.len(), 2);
+        let text = dict(&media[0]);
+        for store in [rich, dict(&text["textStore"])] {
+            assert_eq!(store["formatVersion"].as_unsigned_integer(), Some(5));
+            assert_eq!(
+                store["formattedStringTextAlignmentKey"].as_unsigned_integer(),
+                Some(0)
+            );
+        }
+        let math = dict(&media[1]);
+        assert_eq!(deref(&math["latex"]).as_string(), Some(r"\frac{s}{t}"));
+        assert_eq!(math["locked"].as_boolean(), Some(false));
+        let color = dict(&math["color"]);
+        let classes = &dict(&color["$class"])["$classes"];
+        assert_eq!(classes.as_array().unwrap()[1].as_string(), Some("NSColor"));
+        assert_eq!(color["NSRGB"].as_data(), Some(&b"0 0 0"[..]));
+        Ok(())
     }
 
     #[test]
