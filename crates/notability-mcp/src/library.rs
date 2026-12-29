@@ -120,11 +120,9 @@ pub(crate) fn markdown_for(config: &Config, relative: &Path, raw: &Path) -> Resu
 
 pub fn fetch(config: &Config, id: &str, offset: usize) -> Result<Value> {
     let path = readable_markdown(config, Path::new(id))?;
-    let text = read_text(&path, MAX_TEXT)?;
-    let page: String = text.chars().skip(offset).take(24_000).collect();
-    let end = offset.saturating_add(page.chars().count());
-    let next_offset = (end < text.chars().count()).then_some(end);
-    Ok(json!({"id": id, "title": title(&text, id), "text": page, "url": url(config, id), "metadata": {"next_offset": next_offset, "indexed_byte_limit": MAX_TEXT}}))
+    let text = config.markdown.get(&path, || read_text(&path, MAX_TEXT).map(crate::pages::Text::new))?;
+    let (page, next_offset) = text.page(offset);
+    Ok(json!({"id": id, "title": title(&text.body, id), "text": page, "url": url(config, id), "metadata": {"next_offset": next_offset, "indexed_byte_limit": MAX_TEXT}}))
 }
 
 pub fn file(config: &Config, id: &str, format: &str) -> Result<(PathBuf, &'static str)> {

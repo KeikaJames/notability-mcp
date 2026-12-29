@@ -3,6 +3,7 @@ mod config;
 mod icloud;
 mod http;
 mod library;
+mod pages;
 mod index;
 mod upload;
 mod jobs;
