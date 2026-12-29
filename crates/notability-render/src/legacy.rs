@@ -1020,3 +1020,53 @@ pub(crate) fn ordered_recording_names(bytes: &[u8]) -> Result<Vec<String>> {
     collect(&archive.archive, &mut names, 0);
     Ok(names)
 }
+
+/// Text from a legacy Session.plist in archive order, including editable equations.
+#[derive(Default, Debug)]
+pub struct NativeText {
+    pub text: String,
+    pub text_boxes: usize,
+    pub equations: usize,
+}
+
+pub fn native_text(data: &[u8]) -> Result<NativeText> {
+    const MAX_BYTES: usize = 2 * 1024 * 1024;
+    let archive = Keyed::parse(data)?;
+    let rich = archive
+        .get(archive.root()?, "richText")
+        .context("Unsupported native text archive")?;
+    let contents = |store| {
+        archive
+            .get(store, "attributedString")
+            .and_then(|v| archive.string(v, "stringKey"))
+            .unwrap_or_default()
+    };
+    let body = contents(rich);
+    ensure!(body.len() <= MAX_BYTES, "Text exceeds 2 MiB");
+    let mut result = NativeText {
+        text: body.to_owned(),
+        ..Default::default()
+    };
+    for item in archive.items(rich, "mediaObjects") {
+        let (value, delimiter) = if let Some(store) = archive.get(item, "textStore") {
+            result.text_boxes += 1;
+            (contents(store), "")
+        } else if let Some(latex) = archive.string(item, "latex") {
+            result.equations += 1;
+            (latex, "$$")
+        } else {
+            continue;
+        };
+        if !result.text.is_empty() {
+            result.text.push('\n');
+        }
+        ensure!(
+            result.text.len() + value.len() + 2 * delimiter.len() <= MAX_BYTES,
+            "Text exceeds 2 MiB"
+        );
+        result.text.push_str(delimiter);
+        result.text.push_str(value);
+        result.text.push_str(delimiter);
+    }
+    Ok(result)
+}

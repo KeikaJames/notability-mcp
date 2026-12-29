@@ -354,7 +354,7 @@ fn pdf_info(pdf: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(out.stdout)?)
 }
 
-fn pdf_pages(pdf: &Path) -> Result<usize> {
+pub(crate) fn pdf_pages(pdf: &Path) -> Result<usize> {
     pdf_info(pdf, &[])?.lines().find_map(|line| line.strip_prefix("Pages:"))
         .context("PDF has no page count")?.trim().parse().context("Invalid page count")
 }

@@ -24,6 +24,8 @@ struct FileConfig {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ServerConfig {
+    #[cfg(target_os = "macos")]
+    icloud_root: Option<PathBuf>,
     listen: Option<SocketAddr>,
     public_url: Option<String>,
     oauth: Option<OAuth>,
@@ -39,7 +41,19 @@ struct ServerConfig {
 
 fn default_retention() -> u64 { 86_400 }
 impl Default for ServerConfig {
-    fn default() -> Self { Self { listen: None, public_url: None, oauth: None, browser_downloads: false, warm_models: false, export_retention_seconds: default_retention(), upload_hosts: Vec::new() } }
+    fn default() -> Self {
+        Self {
+            #[cfg(target_os = "macos")]
+            icloud_root: None,
+            listen: None,
+            public_url: None,
+            oauth: None,
+            browser_downloads: false,
+            warm_models: false,
+            export_retention_seconds: default_retention(),
+            upload_hosts: Vec::new(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -53,6 +67,8 @@ pub struct OAuth {
 }
 
 pub struct Config {
+    #[cfg(target_os = "macos")]
+    pub icloud_root: Option<PathBuf>,
     pub root: PathBuf,
     pub raw: PathBuf,
     pub processed: PathBuf,
@@ -86,6 +102,8 @@ impl Config {
         let audio = file.transcription.map(|paths| paths.resolve(base, &library.state));
         let handwriting = Models::new(library.models, library.styles, file.handwriting)?;
         Ok(Self {
+            #[cfg(target_os = "macos")]
+            icloud_root: file.mcp.icloud_root,
             root: library.root,
             raw: library.raw,
             processed: library.processed,

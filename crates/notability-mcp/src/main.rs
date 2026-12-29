@@ -1,4 +1,6 @@
 mod config;
+#[cfg(target_os = "macos")]
+mod icloud;
 mod http;
 mod library;
 mod index;
@@ -218,6 +220,10 @@ impl Server {
             }
         });
         let mut tool_router = Self::tool_router();
+        #[cfg(target_os = "macos")]
+        if !http && config.icloud_root.is_some() {
+            tool_router.merge(Self::icloud_router());
+        }
         for name in ["compose_document", "inspect_document", "transcribe_audio"] {
             if let Some(route) = tool_router.map.get_mut(name) {
                 let mut meta = rmcp::model::Meta::new();
